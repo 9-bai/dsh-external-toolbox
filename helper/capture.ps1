@@ -47,9 +47,9 @@ param(
   [int]$AutoInterval = 350,
   [switch]$CaptureSelf,
   [switch]$AutoTest,
+  [switch]$ProbeTest,
   [switch]$DragTest,
   [switch]$NoActivate,
-  [switch]$NoRestoreClipboard,
   # CardTest only: keep the machine quiet.
   [switch]$SurfaceTest,
   [switch]$FilterTest,
@@ -1010,60 +1010,6 @@ function Get-UiaSelectionTextDeep {
 
 # ---------------------------------------------------------------- clipboard path
 
-function Get-ClipboardSelectionText {
-  param([string]$Keys = "^c")
-  $previous = $null
-  $hadText = $false
-  try { $previous = Get-Clipboard -Raw -ErrorAction SilentlyContinue; $hadText = $true } catch { $previous = $null }
-
-  # Park a unique marker on the clipboard instead of clearing it: clearing can
-  # fail while another process holds the clipboard, and then a stale copy from
-  # an earlier selection would look like a fresh one. Only a value that differs
-  # from both the marker and the old clipboard counts as a real copy.
-  $marker = "dsh-toolbox-" + [guid]::NewGuid().ToString("N")
-  $seeded = $false
-  for ($seedTry = 0; $seedTry -lt 3 -and -not $seeded; $seedTry++) {
-    try { Set-Clipboard -Value $marker } catch { }
-    try { $seeded = ((Get-Clipboard -Raw) -eq $marker) } catch { $seeded = $false }
-    if (-not $seeded) { Start-Sleep -Milliseconds 40 }
-  }
-  if (-not $seeded) {
-    # Another process kept the clipboard, so nothing here can be trusted: the
-    # old value would look like a fresh copy.
-    Write-Trace "capture: clipboard marker blocked"
-    return $null
-  }
-
-  # A single Ctrl+C is often swallowed (focus still moving, app busy), so try a
-  # few times before giving up; the clipboard stays cleared between attempts.
-  $text = $null
-  for ($attempt = 0; $attempt -lt 3 -and [string]::IsNullOrEmpty($text); $attempt++) {
-    if ($attempt -gt 0) { Start-Sleep -Milliseconds 120 }
-    [System.Windows.Forms.SendKeys]::SendWait($Keys)
-    for ($i = 0; $i -lt 10; $i++) {
-      Start-Sleep -Milliseconds 50
-      try {
-        $candidate = Get-Clipboard -Raw -ErrorAction SilentlyContinue
-        if ([string]::IsNullOrEmpty($candidate)) { continue }
-        # The marker is the only reliable signal: the clipboard changes only if
-        # something wrote to it, so "still the marker" means the app ignored the
-        # key. Comparing against the previous value would reject a legitimate
-        # re-copy of the same text.
-        if ($candidate -eq $marker) { continue }
-        $text = $candidate
-        break
-      } catch { }
-    }
-  }
-
-  if (-not $NoRestoreClipboard -and $hadText) {
-    try {
-      if ($null -ne $previous) { Set-Clipboard -Value $previous } else { [System.Windows.Forms.Clipboard]::Clear() }
-    } catch { }
-  }
-  return $text
-}
-
 # ---------------------------------------------------------------- capture
 
 function Invoke-Capture {
@@ -1082,15 +1028,6 @@ function Invoke-Capture {
     $uiaNote = "error=" + $_.Exception.GetType().Name + ":" + $_.Exception.Message
   }
 
-  if ([string]::IsNullOrWhiteSpace($text)) {
-    try {
-      $text = Get-ClipboardSelectionText
-      if (-not [string]::IsNullOrWhiteSpace($text)) { $via = "clipboard" }
-      else { $clipNote = "clip=empty" }
-    } catch {
-      $clipNote = "clip-error=" + $_.Exception.Message
-    }
-  }
 
   if ($env:QUICKASK_DEBUG) {
     Write-Json @{ type = "dbg"; uia = $uiaNote; clip = $clipNote; got = [int]($text -ne $null -and $text -ne "") }
@@ -1212,13 +1149,13 @@ $script:activeTask = "translate"
 $script:activeBtn = $null
 $script:activeLabel = ""
 $script:autoCandidate = ""
+$script:watchGate = [DateTime]::MinValue
 $script:autoCount = 0
 $script:autoShown = ""
 $script:autoShownAt = [DateTime]::MinValue
 $script:pollN = 0
 $script:dismissed = ""
 $script:ownGestureUntil = [DateTime]::MinValue
-$script:clipBlockedUntil = [DateTime]::MinValue
 $script:poll = $null
 $script:runner = $null
 $script:async = $null
@@ -1617,6 +1554,11 @@ function New-Card {
   $script:poll = New-Object System.Windows.Forms.Timer
   $script:poll.Interval = 150
   $script:poll.Add_Tick({ Poll-Translate })
+
+  # Same idea for the word lookup and review fetches.
+  $script:jsonPoll = New-Object System.Windows.Forms.Timer
+  $script:jsonPoll.Interval = 120
+  $script:jsonPoll.Add_Tick({ Poll-JsonGet })
 }
 
 # ---------------------------------------------------------------- quick bar
@@ -2161,42 +2103,6 @@ function Start-GestureCapture {
   $script:gestureTimer.Start()
 }
 
-function Get-AutoSelectionText {
-  $script:hb.step = "uia"
-  $text = $null
-  $script:lastVia = ""
-
-  try {
-    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-    $text = Get-UiaSelectionText -Element $focused
-    if ([string]::IsNullOrWhiteSpace($text)) { $text = Get-UiaSelectionTextDeep -Element $focused -Limit 16 }
-    if ([string]::IsNullOrWhiteSpace($text)) {
-      $fgHwnd = [QuickAsk.Native]::GetForegroundWindow()
-      if ($fgHwnd -ne [IntPtr]::Zero) {
-        $fgRoot = [System.Windows.Automation.AutomationElement]::FromHandle($fgHwnd)
-        if ($null -ne $fgRoot) { $text = Get-UiaSelectionTextDeep -Element $fgRoot -Limit 40 }
-      }
-    }
-  } catch {
-    $text = $null
-  }
-  if (-not [string]::IsNullOrWhiteSpace($text)) { $script:lastVia = "uia" }
-  # Ctrl+C copies in an editor but interrupts a shell, so terminals get
-  # Ctrl+Insert: the copy chord that never reaches the program. When even that
-  # yields nothing we stay quiet for a few seconds instead of poking again.
-  if ([string]::IsNullOrWhiteSpace($text) -and ((Get-Date) -ge $script:clipBlockedUntil)) {
-    $keys = "^c"
-    if ((Test-KeyboardSurface) -or (Test-ConsoleForeground)) { $keys = "^{INSERT}" }
-    try { $text = Get-ClipboardSelectionText -Keys $keys } catch { $text = $null }
-    if ([string]::IsNullOrWhiteSpace($text)) {
-      $script:clipBlockedUntil = (Get-Date).AddSeconds(3)
-    } else {
-      $script:lastVia = "clipboard"
-    }
-  }
-  return $text
-}
-
 
 # Screen capture tools (PixPin, Snipaste, ...) grab the screen with a borderless
 # overlay that covers a whole monitor; while that overlay is up, a drag is the
@@ -2228,21 +2134,14 @@ function Get-ForegroundProcessName {
 $script:TERM_PROCS = @("windowsterminal", "conhost", "openconsole", "mintty", "cmd", "powershell", "pwsh", "bash", "wsl", "wt")
 
 function Test-KeyboardSurface {
+  # Process and class checks only: a UIA call here runs on the hook thread
+  # and its latency is what lets Windows drop a Ctrl.
   $name = (Get-ForegroundProcessName).ToLowerInvariant()
   if ($script:TERM_PROCS -contains $name) { return $true }
   $cls = (Get-ForegroundClassName).ToLowerInvariant()
   foreach ($known in @("consolewindowclass", "cascadia_hosting_window_class", "mintty")) {
     if ($cls -eq $known) { return $true }
   }
-
-  try {
-    $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-    if ($null -ne $focused) {
-      $fc = [string]$focused.Current.ClassName
-      $fn = [string]$focused.Current.Name
-      if ($fc -like "*xterm*" -or $fn -like "*xterm*") { return $true }
-    }
-  } catch { }
   return $false
 }
 
@@ -2298,11 +2197,8 @@ function Invoke-AutoCapture {
   if (Test-ForegroundIsHost) { Write-Trace ("auto host-window capture allowed pid=" + [string](Get-ForegroundOwnerPid)) }
   $blocked = Test-CaptureBlocked
   if ($blocked -ne "") { Write-Trace ("auto skip " + $blocked); return $false }
-  $text = Get-AutoSelectionText
-  Write-Trace ("auto try fg=" + (Get-ForegroundClassName) + " owner=" + $owner + " console=" + (Test-ConsoleForeground) + " len=" + [int]($text.Length))
-  if ([string]::IsNullOrWhiteSpace($text)) { return $false }
-  Show-AutoCapture $text
-  return $true
+  Write-Trace ("auto probe fg=" + (Get-ForegroundClassName) + " owner=" + $owner + " console=" + (Test-ConsoleForeground))
+  return (Start-UiaProbe -Reason auto)
 }
 
 # Runs on its own runspace: it must keep logging even when the UI thread is
@@ -2360,6 +2256,119 @@ function Start-Watchdog {
   $script:watchdogRunner = $runner
 }
 
+
+# UIA is the expensive part, and it must not run on the hook thread.
+$script:uiaProbeScript = @'
+param([int]$DeepLimit, [int]$WindowLimit)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+function Read-From([System.Windows.Automation.AutomationElement]$Element, [int]$Up, [int]$Deep) {
+  if ($null -eq $Element) { return "" }
+  $node = $Element
+  for ($i = 0; $i -lt $Up -and $null -ne $node; $i++) {
+    try {
+      $pattern = $null
+      if ($node.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pattern)) {
+        $ranges = $pattern.GetSelection()
+        if ($null -ne $ranges -and $ranges.Count -gt 0) {
+          $parts = @()
+          foreach ($range in $ranges) {
+            $piece = $range.GetText(-1)
+            if (-not [string]::IsNullOrWhiteSpace($piece)) { $parts += $piece }
+          }
+          if ($parts.Count -gt 0) { return ($parts -join " ") }
+        }
+      }
+    } catch { }
+    try { $node = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($node) } catch { $node = $null }
+  }
+  if ($Deep -le 0) { return "" }
+  try {
+    $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsTextPatternAvailableProperty, $true)
+    $found = $Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition)
+    $taken = 0
+    foreach ($item in $found) {
+      if ($taken -ge $Deep) { break }
+      $taken += 1
+      try {
+        $pattern = $item.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+        $ranges = $pattern.GetSelection()
+        if ($null -ne $ranges -and $ranges.Count -gt 0) {
+          $piece = $ranges[0].GetText(-1)
+          if (-not [string]::IsNullOrWhiteSpace($piece)) { return $piece }
+        }
+      } catch { }
+    }
+  } catch { }
+  return ""
+}
+$text = ""
+try {
+  $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
+  $text = Read-From $focused 6 0
+  if ([string]::IsNullOrWhiteSpace($text)) { $text = Read-From $focused 1 $DeepLimit }
+  if ([string]::IsNullOrWhiteSpace($text)) {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $fg = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)))
+    if ($null -ne $fg) { $text = Read-From $fg 1 $WindowLimit }
+  }
+} catch { $text = "" }
+return (ConvertTo-Json -Compress -InputObject @{ text = [string]$text })
+'@
+$script:uiaRunner = $null
+$script:uiaAsync = $null
+$script:uiaReason = ""
+$script:uiaPoll = $null
+
+function Start-UiaProbe {
+  param([string]$Reason)
+  if ($null -ne $script:uiaAsync -and -not $script:uiaAsync.IsCompleted) { return $false }
+  if ($null -eq $script:uiaPoll) {
+    $script:uiaPoll = New-Object System.Windows.Forms.Timer
+    $script:uiaPoll.Interval = 80
+    $script:uiaPoll.Add_Tick({ Poll-UiaProbe })
+  }
+  $script:uiaReason = $Reason
+  # Create once: constructing a runspace costs tens of milliseconds and
+  # this runs on the hook thread.
+  if ($null -eq $script:uiaRunner) { $script:uiaRunner = [powershell]::Create() }
+  $script:uiaRunner.Commands.Clear()
+  [void]$script:uiaRunner.AddScript($script:uiaProbeScript).AddArgument(16).AddArgument(40)
+  $script:uiaAsync = $script:uiaRunner.BeginInvoke()
+  $script:uiaPoll.Start()
+  return $true
+}
+
+function Stop-UiaProbe {
+  if ($null -ne $script:uiaPoll) { $script:uiaPoll.Stop() }
+  # Keep the runner for the next probe; disposing a busy pipeline blocks.
+  $script:uiaAsync = $null
+}
+
+function Poll-UiaProbe {
+  if ($null -eq $script:uiaAsync -or -not $script:uiaAsync.IsCompleted) { return }
+  $raw = ""
+  try {
+    $out = $script:uiaRunner.EndInvoke($script:uiaAsync)
+    $raw = (@($out) | ForEach-Object { "$_" }) -join ""
+  } catch { $raw = "" }
+  $reason = $script:uiaReason
+  Stop-UiaProbe
+  $text = ""
+  try {
+    if ($raw -ne "") { $text = [string](($raw | ConvertFrom-Json).text) } 
+  } catch { $text = "" }
+  if ($reason -eq "watch") {
+    Apply-WatchText $text
+    return
+  }
+  if (-not [string]::IsNullOrWhiteSpace($text)) {
+    $script:lastVia = "uia"
+    Show-AutoCapture $text
+    return
+  }
+}
+
 function Update-Guarded {
   # Escape is only swallowed while our own UI is on screen; the hook checks the
   # handles natively, so they have to be kept current.
@@ -2369,6 +2378,21 @@ function Update-Guarded {
   if ($null -ne $script:bar) { $handles[1] = $script:bar.Handle }
   if ($null -ne $script:langMenu) { $handles[2] = $script:langMenu.Handle }
   $script:keyWatcher.Guarded = $handles
+}
+
+function Apply-WatchText([string]$text) {
+  # Runs on the UI thread with an already-computed selection.
+  if ([string]::IsNullOrWhiteSpace($text) -or $text.Trim().Length -lt 2) {
+    $script:autoCandidate = ""
+    $script:autoCount = 0
+    $script:dismissed = ""
+    return
+  }
+  $text = $text -replace "`r`n", "`n"
+  if ($text -eq $script:autoShown) { return }
+  if ($text -eq $script:autoCandidate) { $script:autoCount += 1 } else { $script:autoCandidate = $text; $script:autoCount = 1 }
+  if ($script:autoCount -lt 2) { return }
+  Show-AutoCapture $text
 }
 
 function Watch-Selection {
@@ -2383,34 +2407,12 @@ function Watch-Selection {
   if (Test-CaptureBlocked -ne "") { return }
   # See Test-ForegroundIsHost: never hammer the DSH window with UIA queries.
   if (-not $CaptureSelf -and (Test-ForegroundIsHost)) { return }
-
-  $text = $null
-  try {
-    if ($null -eq $Element) { $Element = [System.Windows.Automation.AutomationElement]::FocusedElement }
-    $text = Get-UiaSelectionText -Element $Element
-  } catch {
-    $text = $null
-  }
-
-  if ([string]::IsNullOrWhiteSpace($text)) {
-    # A deep scan is expensive, so the poll only pays for it occasionally.
-    $script:pollN += 1
-    if (($script:pollN % 6) -eq 0) {
-      try { $text = Get-UiaSelectionTextDeep -Element $Element -Limit 12 } catch { $text = $null }
-    }
-  }
-  if ([string]::IsNullOrWhiteSpace($text) -or $text.Trim().Length -lt 2) {
-    $script:autoCandidate = ""
-    $script:autoCount = 0
-    $script:dismissed = ""
-    return
-  }
-
-  $text = $text -replace "`r`n", "`n"
-  if ($text -eq $script:autoShown) { return }
-  if ($text -eq $script:autoCandidate) { $script:autoCount += 1 } else { $script:autoCandidate = $text; $script:autoCount = 1 }
-  if ($script:autoCount -lt 2) { return }
-  Show-AutoCapture $text
+  if ($null -ne $Element) { return }
+  # Probing costs a runspace spin-up, so the watch ticks at most every 700 ms.
+  $now = Get-Date
+  if ($now -lt $script:watchGate) { return }
+  $script:watchGate = $now.AddMilliseconds(700)
+  [void](Start-UiaProbe -Reason watch)
 }
 # ---------------------------------------------------------------- translation
 
@@ -2542,25 +2544,6 @@ function Speak-Text([string]$Text, [string]$Lang) {
   if (Speak-Neural $Text $Lang) { return }
   Speak-Sapi $Text $Lang
 }
-function Invoke-ToolboxJson([string]$Url) {
-  if ([string]::IsNullOrWhiteSpace($Url)) { return $null }
-  try {
-    $request = [System.Net.HttpWebRequest]::Create($Url)
-    $request.Method = "GET"
-    $request.Timeout = 8000
-    $request.ReadWriteTimeout = 8000
-    $response = $request.GetResponse()
-    $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
-    $body = $reader.ReadToEnd()
-    $reader.Dispose()
-    $response.Close()
-    return ($body | ConvertFrom-Json)
-  } catch {
-    Write-Trace ("review request failed: " + $_.Exception.Message)
-    return $null
-  }
-}
-
 function Get-ReviewUrl([string]$Query) {
   $base = $script:TranslateUrl
   if ([string]::IsNullOrWhiteSpace($base)) { return "" }
@@ -2734,17 +2717,95 @@ function Invoke-WordLookup {
   $full = $url + "?w=" + [uri]::EscapeDataString($Word) +
     "&s=" + [uri]::EscapeDataString($sentence) +
     "&t=" + [uri]::EscapeDataString($translation)
-  $data = Invoke-ToolboxJson $full
+  Start-JsonGet $full "word" $Word
+}
+
+function Apply-WordData($data, [string]$word) {
   if ($null -eq $data -or $data.ok -ne $true) {
-    Write-Trace ("word lookup failed: " + $Word)
+    Write-Trace ("word lookup failed: " + $word)
     return
   }
   Show-WordPopup -Word ([string]$data.word) -Entry ([string]$data.entry) -Match ([string]$data.match) -Ipa ([string]$data.ipa)
-  Write-Trace ("word popup: " + $Word + " match=" + [string]$data.match)
+  Write-Trace ("word popup: " + $word + " match=" + [string]$data.match)
   # Selecting the matched fragment inside the translation pane would never be
   # visible: the card refuses focus (WS_EX_NOACTIVATE), and a read-only TextBox
   # only paints its selection while focused. The fragment is shown in the popup
   # instead, and "copy" already prefers the selection when one exists.
+}
+
+# One background request at a time: the UI thread only starts it and polls.
+$script:jsonRunner = $null
+$script:jsonAsync = $null
+$script:jsonKind = ""
+$script:jsonPayload = $null
+
+function Start-JsonGet {
+  param([string]$Url, [string]$Kind, $Payload)
+  if ([string]::IsNullOrWhiteSpace($Url)) { return }
+  if ($null -ne $script:jsonAsync -and -not $script:jsonAsync.IsCompleted) { return }
+  if ($null -eq $script:jsonPoll) {
+    # Test modes never build the card, so create the timer on first use.
+    $script:jsonPoll = New-Object System.Windows.Forms.Timer
+    $script:jsonPoll.Interval = 120
+    $script:jsonPoll.Add_Tick({ Poll-JsonGet })
+  }
+  if ($null -ne $script:jsonPoll) { $script:jsonPoll.Stop() }
+$script:jsonKind = $Kind
+$script:jsonPayload = $Payload
+$script:jsonRunner = [powershell]::Create()
+  [void]$script:jsonRunner.AddScript({
+    param($address)
+    try {
+      $request = [System.Net.HttpWebRequest]::Create($address)
+      $request.Method = "GET"
+      $request.Timeout = 15000
+      $request.ReadWriteTimeout = 15000
+      $response = $request.GetResponse()
+      try {
+        $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        $body = $reader.ReadToEnd()
+        $reader.Dispose()
+        return $body
+      } finally { $response.Close() }
+    } catch {
+      return "@@ERROR@@" + $_.Exception.Message
+    }
+  }).AddArgument($Url)
+  $script:jsonAsync = $script:jsonRunner.BeginInvoke()
+  if ($null -ne $script:jsonPoll) { $script:jsonPoll.Start() }
+}
+
+function Poll-JsonGet {
+  if ($null -eq $script:jsonAsync -or -not $script:jsonAsync.IsCompleted) { return }
+  if ($null -ne $script:jsonPoll) { $script:jsonPoll.Stop() }
+  $body = ""
+  try {
+    $out = $script:jsonRunner.EndInvoke($script:jsonAsync)
+    $body = (@($out) | ForEach-Object { "$_" }) -join ""
+  } catch {
+    $body = "@@ERROR@@" + $_.Exception.Message
+  }
+  try { $script:jsonRunner.Dispose() } catch { }
+$script:jsonRunner = $null
+$script:jsonAsync = $null
+  $kind = $script:jsonKind
+  $payload = $script:jsonPayload
+  $script:jsonKind = ""
+$script:jsonPayload = $null
+
+  if ($body.StartsWith("@@ERROR@@")) {
+    Write-Trace ("json get failed: " + $body.Substring(9))
+    return
+  }
+  $parsed = $null
+  try { $parsed = $body | ConvertFrom-Json } catch { $parsed = $null }
+  if ($null -eq $parsed) {
+    Write-Trace "json get failed: bad response"
+    return
+  }
+  if ($kind -eq "word") { Apply-WordData $parsed ([string]$payload); return }
+  if ($kind -eq "grade") { Start-ReviewFetch; return }
+  if ($kind -eq "review") { Apply-ReviewData $parsed; return }
 }
 function New-ReviewForm {
   $f = New-Object QuickAsk.CardForm
@@ -2947,8 +3008,19 @@ function Show-Review {
   Update-ReviewCard
 }
 
+# Starting the fetch and applying its result are separate so the request never
+# runs on the UI thread (see Start-JsonGet).
+function Start-ReviewFetch {
+  $url = Get-ReviewUrl ""
+  if ([string]::IsNullOrWhiteSpace($url)) { return }
+  Start-JsonGet $url "review" $null
+}
+
 function Update-ReviewCard {
-  $data = Invoke-ToolboxJson (Get-ReviewUrl "")
+  Start-ReviewFetch
+}
+
+function Apply-ReviewData($data) {
   if ($null -eq $data -or $data.ok -ne $true) {
     $script:reviewWordLabel.Text = (U 0x8BFB, 0x53D6, 0x5931, 0x8D25)
     return
@@ -2964,8 +3036,8 @@ function Update-ReviewCard {
     $script:reviewMeaningLabel.Visible = $false
     $script:reviewMeaningLabel.Text = ""
     $script:reviewCtxLabel.Text = ""
-  $script:reviewIpaLabel.Text = ""
-  $script:reviewIpaLabel.Visible = $false
+    $script:reviewIpaLabel.Text = ""
+    $script:reviewIpaLabel.Visible = $false
     return
   }
   $script:reviewWord = [string]$item.word
@@ -2984,14 +3056,11 @@ function Update-ReviewCard {
   $dot = [string][char]0x00B7
   $script:reviewStatus.Text = (U 0x4ECA, 0x5929, 0x8FD8, 0x6709) + " " + [string]$script:reviewDue + " " + (U 0x4E2A) + "  " + $dot + "  " + (U 0x5171) + " " + [string]$script:reviewTotal + " " + (U 0x4E2A)
   $script:reviewTranslate.Visible = $true
-  $script:reviewGrades.Visible = $false
 }
-
 function Send-ReviewGrade([string]$Grade) {
   if ($script:reviewWord -eq "") { return }
   $q = "?word=" + [uri]::EscapeDataString($script:reviewWord) + "&grade=" + [uri]::EscapeDataString($Grade)
-  [void](Invoke-ToolboxJson (Get-ReviewUrl $q))
-  Update-ReviewCard
+  Start-JsonGet (Get-ReviewUrl $q) "grade" $null
 }
 function Open-VocabBook {
   $dir = Join-Path $env:APPDATA "dsh-external-toolbox"
@@ -3169,13 +3238,13 @@ if ($SurfaceTest) {
     class = $fgCls
     console = (Test-ConsoleForeground)
     keyboard = (Test-KeyboardSurface)
-    cooldown = ((Get-Date) -lt $script:clipBlockedUntil)
     selfFocus = $visible
   }
   exit 0
 }
 
 if ($SelfTest) {
+  # The probe window is a plain WinForms text box, so force the clipboard path.
   $form = New-Object System.Windows.Forms.Form
   $form.Text = "external-toolbox-selftest"
   $form.Size = New-Object System.Drawing.Size(320, 160)
@@ -3211,6 +3280,31 @@ if ($SelfTest) {
 }
 
 # ---------------------------------------------------------------- auto test
+
+if ($ProbeTest) {
+  $CaptureSelf = $true
+  New-Card
+  if ($null -ne $script:hb) { $script:hb.step = "probe-test" }
+  [void](Start-UiaProbe -Reason "watch")
+  $deadline = (Get-Date).AddSeconds(6)
+  $shown = $false
+  while ((Get-Date) -lt $deadline -and -not $shown) {
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 40
+    if ($null -ne $script:bar -and $script:bar.Visible) { $shown = $true }
+  }
+  Write-Json @{
+    type = "probe"
+    shown = $shown
+    lastVia = $script:lastVia
+    text = [string]$script:autoShown
+    chars = ([string]$script:autoShown).Length
+  }
+  Hide-Bar
+  Hide-Card
+  [System.Windows.Forms.Application]::Exit()
+  exit 0
+}
 
 if ($AutoTest) {
   $CaptureSelf = $true
@@ -3362,7 +3456,7 @@ if ($ReviewTest) {
     for ($i = 0; $i -lt 10; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
     Send-ReviewGrade $ReviewGrade
   }
-  for ($i = 0; $i -lt 20; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+  for ($i = 0; $i -lt 80; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
   if ($ShotPath -ne "") {
     $script:reviewForm.Refresh()
     [System.Windows.Forms.Application]::DoEvents()
@@ -3386,7 +3480,7 @@ if ($WordTest) {
   $script:dstText = ""
   $w = if ($Word -ne "") { $Word } else { "conditions" }
   Invoke-WordLookup $w
-  for ($i = 0; $i -lt 20; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 40 }
+  for ($i = 0; $i -lt 80; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
   if ($ShotPath -ne "" -and $null -ne $script:wordPop) {
     $script:wordPop.Refresh()
     [System.Windows.Forms.Application]::DoEvents()

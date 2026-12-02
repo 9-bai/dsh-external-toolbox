@@ -176,6 +176,9 @@ namespace QuickAsk {
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
         [DllImport("user32.dll")]
         public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
+
+  [DllImport("user32.dll")]
+  public static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll")]
         public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
         [DllImport("user32.dll")]
@@ -2111,6 +2114,92 @@ function Start-GestureCapture {
 $script:SKIP_PROCS = @("pixpin", "snipaste", "sharex", "screentogif", "snippingtool", "screenclippinghost", "greenshot", "faststone")
 
 $script:lastVia = ""
+
+# Cooldown after a failed copy, so repeated gestures cannot hammer the clipboard.
+$script:clipBlockedUntil = [DateTime]::MinValue
+
+function Test-ModifiersHeld {
+  # Sending Ctrl+C while the user holds Ctrl steals their modifier: skip instead.
+  foreach ($vk in @(0x11, 0x10, 0x12)) {
+    try {
+      if (([QuickAsk.Native]::GetAsyncKeyState($vk) -band 0x8000) -ne 0) { return $true }
+    } catch { }
+  }
+  return $false
+}
+
+function Get-ClipboardSnapshot {
+  # Text, images and file drops cover essentially every real clipboard; when
+  # something else is in there we must NOT copy over it.
+  $snapshot = @{ text = $null; image = $null; files = $null; unknown = $false }
+  $sawFormat = $false
+  try {
+    $formats = [System.Windows.Forms.Clipboard]::GetDataObject().GetFormats()
+    if ($null -ne $formats -and $formats.Count -gt 0) { $sawFormat = $true }
+  } catch { }
+  if (-not $sawFormat) { return $snapshot }
+  try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $snapshot.text = [System.Windows.Forms.Clipboard]::GetText(); $sawFormat = $true } } catch { }
+  try { if ([System.Windows.Forms.Clipboard]::ContainsImage()) { $snapshot.image = [System.Windows.Forms.Clipboard]::GetImage() } } catch { }
+  try { if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { $snapshot.files = [System.Windows.Forms.Clipboard]::GetFileDropList() } } catch { }
+  if ($null -eq $snapshot.text -and $null -eq $snapshot.image -and $null -eq $snapshot.files) { $snapshot.unknown = $true }
+  return $snapshot
+}
+
+function Restore-ClipboardSnapshot($snapshot) {
+  $data = New-Object System.Windows.Forms.DataObject
+  if ($null -ne $snapshot.text) { $data.SetData([System.Windows.Forms.DataFormats]::UnicodeText, $snapshot.text) }
+  if ($null -ne $snapshot.image) { $data.SetData([System.Windows.Forms.DataFormats]::Bitmap, $snapshot.image) }
+  if ($null -ne $snapshot.files) { $data.SetData([System.Windows.Forms.DataFormats]::FileDrop, $snapshot.files) }
+  if ($data.GetFormats().Count -eq 0) { return $true }
+  for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    try { [System.Windows.Forms.Clipboard]::SetDataObject($data, $true); return $true } catch { Start-Sleep -Milliseconds 60 }
+  }
+  return $false
+}
+
+function Get-ClipboardSelectionText([string]$Keys = "^c") {
+  if ($script:clipBlockedUntil -gt (Get-Date)) {
+    Write-Trace "capture: clipboard cooling down"
+    return ""
+  }
+  if (Test-ModifiersHeld) {
+    Write-Trace "capture: clipboard skipped (modifier held)"
+    return ""
+  }
+  $snapshot = Get-ClipboardSnapshot
+  if ($snapshot.unknown) {
+    Write-Trace "capture: clipboard skipped (unsupported clipboard content)"
+    $script:clipBlockedUntil = (Get-Date).AddSeconds(5)
+    return ""
+  }
+  $text = ""
+  try {
+    [System.Windows.Forms.SendKeys]::SendWait($Keys)
+  } catch {
+    Write-Trace ("capture: sendkeys failed " + $_.Exception.Message)
+    $script:clipBlockedUntil = (Get-Date).AddSeconds(3)
+    return ""
+  }
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 50
+    $candidate = ""
+    try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $candidate = [string][System.Windows.Forms.Clipboard]::GetText() } } catch { $candidate = "" }
+    if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+    if ($null -ne $snapshot.text -and $candidate -eq [string]$snapshot.text) { continue }
+    $text = $candidate
+    break
+  }
+  if (-not (Restore-ClipboardSnapshot $snapshot)) {
+    Write-Trace "capture: clipboard restore failed"
+  }
+  if ([string]::IsNullOrWhiteSpace($text)) {
+    Write-Trace ("capture: clipboard empty via " + $Keys)
+    $script:clipBlockedUntil = (Get-Date).AddSeconds(2)
+    return ""
+  }
+  Write-Trace ("capture: clipboard len=" + $text.Length + " via " + $Keys)
+  return $text
+}
 $script:fgProcPid = 0
 $script:fgProcName = ""
 
@@ -2259,10 +2348,14 @@ function Start-Watchdog {
 
 # UIA is the expensive part, and it must not run on the hook thread.
 $script:uiaProbeScript = @'
-param([int]$DeepLimit, [int]$WindowLimit)
+param([int]$FgHwnd, [int]$DeepFocused, [int]$DeepWindow, [string]$LogPath)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-function Read-From([System.Windows.Automation.AutomationElement]$Element, [int]$Up, [int]$Deep) {
+function Write-Note([string]$Text) {
+  if ([string]::IsNullOrWhiteSpace($LogPath)) { return }
+  try { Add-Content -Path $LogPath -Value ((Get-Date).ToString("o") + " probe: " + $Text) -Encoding ASCII } catch { }
+}
+function Read-Selection([System.Windows.Automation.AutomationElement]$Element, [int]$Up, [int]$Deep) {
   if ($null -eq $Element) { return "" }
   $node = $Element
   for ($i = 0; $i -lt $Up -and $null -ne $node; $i++) {
@@ -2305,14 +2398,18 @@ function Read-From([System.Windows.Automation.AutomationElement]$Element, [int]$
 $text = ""
 try {
   $focused = [System.Windows.Automation.AutomationElement]::FocusedElement
-  $text = Read-From $focused 6 0
-  if ([string]::IsNullOrWhiteSpace($text)) { $text = Read-From $focused 1 $DeepLimit }
+  $text = Read-Selection $focused 6 $DeepFocused
   if ([string]::IsNullOrWhiteSpace($text)) {
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $fg = $root.FindFirst([System.Windows.Automation.TreeScope]::Children, (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::HasKeyboardFocusProperty, $true)))
-    if ($null -ne $fg) { $text = Read-From $fg 1 $WindowLimit }
+    if ($FgHwnd -ne 0) {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$FgHwnd)
+      if ($null -ne $root) { $text = Read-Selection $root 0 $DeepWindow }
+    }
   }
-} catch { $text = "" }
+  if ([string]::IsNullOrWhiteSpace($text)) { if ($LogPath -match "auto") { Write-Note ("empty focused=" + $(if ($null -eq $focused) { "null" } else { ([string]$focused.Current.ClassName) }) + " hwnd=" + [string]$FgHwnd) } }
+} catch {
+  Write-Note ("failed " + $_.Exception.GetType().Name + ": " + $_.Exception.Message)
+  $text = ""
+}
 return (ConvertTo-Json -Compress -InputObject @{ text = [string]$text })
 '@
 $script:uiaRunner = $null
@@ -2333,7 +2430,11 @@ function Start-UiaProbe {
   # this runs on the hook thread.
   if ($null -eq $script:uiaRunner) { $script:uiaRunner = [powershell]::Create() }
   $script:uiaRunner.Commands.Clear()
-  [void]$script:uiaRunner.AddScript($script:uiaProbeScript).AddArgument(16).AddArgument(40)
+  # The runspace cannot call the Win32 helper, so the handle comes from here;
+  # FromHandle is what lets app-hosted Chromium windows (TRAE, VS Code) work.
+  $fg = 0
+  try { $fg = [int64]([QuickAsk.Native]::GetForegroundWindow().ToInt64()) } catch { $fg = 0 }
+  [void]$script:uiaRunner.AddScript($script:uiaProbeScript).AddArgument($fg).AddArgument(24).AddArgument(80).AddArgument($script:LogPath)
   $script:uiaAsync = $script:uiaRunner.BeginInvoke()
   $script:uiaPoll.Start()
   return $true
@@ -2356,7 +2457,7 @@ function Poll-UiaProbe {
   Stop-UiaProbe
   $text = ""
   try {
-    if ($raw -ne "") { $text = [string](($raw | ConvertFrom-Json).text) } 
+    if ($raw -ne "") { $text = [string](($raw | ConvertFrom-Json).text) }
   } catch { $text = "" }
   if ($reason -eq "watch") {
     Apply-WatchText $text
@@ -2367,6 +2468,17 @@ function Poll-UiaProbe {
     Show-AutoCapture $text
     return
   }
+  # Some editors (TRAE, a few Electron apps) expose nothing to UI Automation.
+  # Only then fall back to a copy, and never while the user holds a modifier.
+  $keys = "^c"
+  if ((Test-KeyboardSurface) -or (Test-ConsoleForeground)) { $keys = "^{INSERT}" }
+  $copied = Get-ClipboardSelectionText -Keys $keys
+  if (-not [string]::IsNullOrWhiteSpace($copied)) {
+    $script:lastVia = "clipboard"
+    Show-AutoCapture $copied
+    return
+  }
+  Write-Trace ("auto skipped: no text from " + $script:uiaReason + "")
 }
 
 function Update-Guarded {

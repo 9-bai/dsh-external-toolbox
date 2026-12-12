@@ -46,6 +46,8 @@ param(
   [switch]$NoAuto,
   [int]$AutoInterval = 350,
   [switch]$CaptureSelf,
+  [double]$ForceScale = 0,
+  [switch]$NoDpiAware,
   [switch]$AutoTest,
   [switch]$ProbeTest,
   [switch]$DragTest,
@@ -1049,10 +1051,12 @@ function Invoke-Capture {
 # blurry and makes GetWindowRect report virtualized coordinates.
 $script:dpi = 96
 $script:scale = 1.0
+if (-not $NoDpiAware) {
 try {
   [void][QuickAsk.Native]::SetProcessDpiAwarenessContext([IntPtr](-4))
 } catch {
   try { [void][QuickAsk.Native]::SetProcessDPIAware() } catch { }
+}
 }
 try {
   # The card is laid out once, so key the scale off the primary display:
@@ -1067,6 +1071,7 @@ try {
     $script:dpi = [int]$dx
   }
 } catch { }
+if ($ForceScale -gt 0 -and $NoDpiAware) { $script:dpi = 96 }
 if ($script:dpi -le 96) {
   try {
     $g = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
@@ -1083,14 +1088,27 @@ try {
   $cap = [Math]::Min($capW, $capH)
   if ($cap -gt 0.5 -and $script:scale -gt $cap) { $script:scale = $cap }
 } catch { }
-Write-Trace ("dpi=" + $script:dpi + " scale=" + [Math]::Round($script:scale, 3))
+if ($ForceScale -gt 0) { $script:scale = [double]$ForceScale }
+# WinForms turns points into pixels with the *system* dpi, which can disagree
+# with the monitor dpi detected above (a 125% text setting on a display we read
+# as 96 dpi). Dividing by it keeps text inside boxes sized by Sz().
+$script:fontScale = 1.0
+try {
+  $fg = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+  $fdpi = [double]$fg.DpiX
+  $fg.Dispose()
+  if ($fdpi -ge 96) { $script:fontScale = [Math]::Max(1.0, ($fdpi / 96.0)) }
+} catch {
+  $script:fontScale = [Math]::Max(1.0, $script:scale)
+}
+Write-Trace ("dpi=" + $script:dpi + " scale=" + [Math]::Round($script:scale, 3) + " font=" + [Math]::Round($script:fontScale, 2))
 
 function Sz([double]$v) { return [int][Math]::Round($v * $script:scale) }
 # Font sizes below are design pixels at 96 dpi, the same unit as Sz(), so text and
 # layout stay in step. Points are 0.75 px at 96 dpi, and the control converts
 # points with the monitor dpi on its own, so multiply by scale exactly once.
-function Fs([double]$px) { return (New-Object System.Drawing.Font("Microsoft YaHei UI", [float]($px * 0.75))) }
-function FsB([double]$px) { return (New-Object System.Drawing.Font("Microsoft YaHei UI", [float]($px * 0.75), [System.Drawing.FontStyle]::Bold)) }
+function Fs([double]$px) { return (New-Object System.Drawing.Font("Microsoft YaHei UI", [float](($px * 0.75) * $script:scale / $script:fontScale))) }
+function FsB([double]$px) { return (New-Object System.Drawing.Font("Microsoft YaHei UI", [float](($px * 0.75) * $script:scale / $script:fontScale), [System.Drawing.FontStyle]::Bold)) }
 
 # ---------------------------------------------------------------- card styles
 
@@ -1115,7 +1133,8 @@ function New-CardButton {
   $b.AutoSize = $true
   $b.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
   $b.MinimumSize = New-Object System.Drawing.Size((Sz $Width), (Sz 22))
-  $b.Padding = New-Object System.Windows.Forms.Padding((Sz 9), 0, (Sz 9), 0)
+  # 6px of side padding keeps room for two CJK glyphs even at 100% scaling.
+  $b.Padding = New-Object System.Windows.Forms.Padding((Sz 6), 0, (Sz 6), 0)
   $b.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
   $b.BackColor = $BTN_BG
   $b.ForeColor = $INK
@@ -1255,16 +1274,18 @@ function New-Card {
   $title.Text = $T_SCRAPE + (U 0x00B7) + (U 0x5916, 0x90E8, 0x5DE5, 0x5177, 0x7BB1)
   $title.ForeColor = $ACCENT
   $title.Font = FsB 15
-  $title.AutoSize = $true
+  $title.AutoSize = $false
+  $title.AutoEllipsis = $false
   $title.Location = New-Object System.Drawing.Point((Sz 14), (Sz 9))
+  $title.Size = New-Object System.Drawing.Size((Sz 196), (Sz 18))
 
   # Explicit placement beats docking here: the header must read
   # [title ............ language picker] [x]
   $btnX = New-CardButton (U 0x2715) 22
   $btnX.AutoSize = $false
   $btnX.MinimumSize = New-Object System.Drawing.Size((Sz 22), (Sz 16))
-  $btnX.Size = New-Object System.Drawing.Size((Sz 22), (Sz 18))
-  $btnX.Location = New-Object System.Drawing.Point((Sz 372), (Sz 8))
+  $btnX.Size = New-Object System.Drawing.Size((Sz 22), (Sz 22))
+  $btnX.Location = New-Object System.Drawing.Point((Sz (400 - 12 - 22)), (Sz 6))
   $btnX.FlatAppearance.BorderSize = 1
   $btnX.FlatAppearance.BorderColor = $LINE
   $btnX.BackColor = $BTN_BG
@@ -1277,8 +1298,8 @@ function New-Card {
   $btnLang = New-CardButton ($script:LANG_LABELS[$script:lang] + " " + (U 0x25BE)) 60
   $btnLang.AutoSize = $false
   $btnLang.MinimumSize = New-Object System.Drawing.Size((Sz 78), (Sz 16))
-  $btnLang.Size = New-Object System.Drawing.Size((Sz 78), (Sz 18))
-  $btnLang.Location = New-Object System.Drawing.Point((Sz 286), (Sz 8))
+  $btnLang.Size = New-Object System.Drawing.Size((Sz 78), (Sz 22))
+  $btnLang.Location = New-Object System.Drawing.Point((Sz (400 - 12 - 22 - 6 - 78)), (Sz 6))
   $btnLang.FlatAppearance.BorderSize = 1
   $btnLang.FlatAppearance.BorderColor = $LINE
   $btnLang.BackColor = $BTN_BG
@@ -1290,8 +1311,8 @@ function New-Card {
   $btnVocab = New-CardButton (U 0x751F, 0x8BCD) 56
   $btnVocab.AutoSize = $false
   $btnVocab.MinimumSize = New-Object System.Drawing.Size((Sz 56), (Sz 16))
-  $btnVocab.Size = New-Object System.Drawing.Size((Sz 56), (Sz 18))
-  $btnVocab.Location = New-Object System.Drawing.Point((Sz 222), (Sz 8))
+  $btnVocab.Size = New-Object System.Drawing.Size((Sz 56), (Sz 22))
+  $btnVocab.Location = New-Object System.Drawing.Point((Sz (400 - 12 - 22 - 6 - 78 - 6 - 56)), (Sz 6))
   $btnVocab.FlatAppearance.BorderSize = 1
   $btnVocab.FlatAppearance.BorderColor = $LINE
   $btnVocab.BackColor = $BTN_BG
@@ -1402,8 +1423,8 @@ function New-Card {
   $status.Text = ""
   $status.ForeColor = $INK_DIM
   $status.AutoSize = $false
-  $status.Dock = [System.Windows.Forms.DockStyle]::Left
-  $status.Width = (Sz 200)
+  # Filled last: it only takes what the right-docked buttons leave over.
+  $status.Dock = [System.Windows.Forms.DockStyle]::Fill
   $status.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
   $status.Padding = New-Object System.Windows.Forms.Padding((Sz 11), 0, 0, 0)
 
@@ -1415,11 +1436,17 @@ function New-Card {
   $buttons.Padding = New-Object System.Windows.Forms.Padding(0, (Sz 10), (Sz 12), (Sz 10))
   $buttons.BackColor = $BAR_BG
 
-  $btnTranslate = New-CardButton $T_TRANSLATE 64
-  $btnExplain = New-CardButton $T_EXPLAIN 64
-  $btnAsk = New-CardButton $T_ASK 56
-  $btnSave = New-CardButton $T_SAVE 56
-  $btnCopy = New-CardButton $T_COPY 56
+  # Fixed widths so five labels always fit inside 400 design px; the height comes
+  # from the button's own minimum (18 clipped the glyphs at 100% scaling).
+  $btnTranslate = New-CardButton $T_TRANSLATE 54
+  $btnExplain = New-CardButton $T_EXPLAIN 54
+  $btnAsk = New-CardButton $T_ASK 48
+  $btnSave = New-CardButton $T_SAVE 48
+  $btnCopy = New-CardButton $T_COPY 48
+  foreach ($b in @($btnTranslate, $btnExplain, $btnAsk, $btnSave, $btnCopy)) {
+    $b.AutoSize = $false
+    $b.Width = (Sz 54)
+  }
   $buttons.Controls.Add($btnTranslate)
   $buttons.Controls.Add($btnExplain)
   $buttons.Controls.Add($btnAsk)
@@ -3660,7 +3687,9 @@ if ($CardTest) {
       $mb.Save(($ShotPath + ".menu.png"), [System.Drawing.Imaging.ImageFormat]::Png)
       $mb.Dispose()
     }
-Write-Json @{ type = "shot"; path = $ShotPath; copy = $script:btnCopy.Text; dst = $script:dstText; target = $script:lang; chip = $script:btnLang.Text }
+$hb = @()
+foreach ($c in @($script:head.Controls)) { $hb += ($c.GetType().Name + ":" + $c.Bounds.ToString() + ":vis=" + $c.Visible + ":txt=" + $c.Text) }
+Write-Json @{ type = "shot"; path = $ShotPath; copy = $script:btnCopy.Text; dst = $script:dstText; target = $script:lang; chip = $script:btnLang.Text; head = $hb; card = $script:card.ClientSize.ToString() }
       $geo = (Get-ScrollGeometry $script:txtDst $script:sbDst)
       Write-Json @{ type = "lane"; over = $geo.over; total = $geo.total; visible = $geo.visible; height = $geo.height; top = $geo.top }
       [void][QuickAsk.Native]::SendMessage($script:txtDst.Handle, 0x00B6, [IntPtr]::Zero, [IntPtr]5)

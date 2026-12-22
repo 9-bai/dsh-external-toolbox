@@ -6,13 +6,15 @@
 #   -CardTest   render the floating card with sample text, screenshot it to
 #               -ShotPath, exit. Used to verify the layout without a hotkey.
 #   -Once       capture the current focus once, print the result, exit.
+#   -SwitchTest verify the pause/resume state, gating and toast; exit.
 #   (default)   register the global hotkey, wait in a message loop, and for every
 #               press: capture the selection in the focused app, then show the
 #               floating card in place so translating never needs the DSH window.
 #
 # Output contract (one JSON object per line, UTF-8):
-#   {"type":"ready","hotkey":"Ctrl+Alt+Q"}
+#   {"type":"ready","hotkey":"Ctrl+Alt+Q","toggleHotkey":"Alt+Q","enabled":true}
 #   {"type":"selection","id":"...","text":"...","via":"uia|clipboard","chars":123}
+#   {"type":"toggle","enabled":false,"hotkey":"Alt+Q","persisted":true}
 #   {"type":"intent","intent":"ask","id":"..."}
 #   {"type":"error","message":"..."}
 #
@@ -23,6 +25,7 @@
 [CmdletBinding()]
 param(
   [string]$Hotkey = "Ctrl+Alt+Q",
+  [string]$ToggleHotkey = "Alt+Q",
   [string]$WindowTitle = "DeepSeek Harness",
   [string]$TranslateUrl = "",
   # CardTest only: which task to run ("translate" or "explain").
@@ -43,6 +46,8 @@ param(
   [switch]$ReviewSpeak,
   [switch]$ActivateTest,
   [string]$ShotPath = "",
+  # Tests pass a private state file so they never change the real switch.
+  [string]$StatePath = "",
   [switch]$NoAuto,
   [int]$AutoInterval = 350,
   [switch]$CaptureSelf,
@@ -57,7 +62,8 @@ param(
   [switch]$FilterTest,
   [switch]$NoSpeak,
   [string]$Word = "",
-  [switch]$WordTest
+  [switch]$WordTest,
+  [switch]$SwitchTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -77,6 +83,15 @@ $script:LANG_LABELS = @{
 $script:lang = "auto"
 if ($script:LANG_CODES -contains $Target) { $script:lang = $Target }
 
+# The switch outlives helper restarts. Keep it beside the vocabulary book so a
+# plugin upgrade/reinstall does not silently forget that the user paused it.
+$script:stateIsExplicit = -not [string]::IsNullOrWhiteSpace($StatePath)
+if ($script:stateIsExplicit) {
+  $script:StatePath = [System.IO.Path]::GetFullPath($StatePath)
+} else {
+  $script:StatePath = Join-Path (Join-Path $env:APPDATA "dsh-external-toolbox") "state.json"
+}
+
 # Same trace file the host half writes, so a failed start leaves evidence even
 # though the DSH desktop app's stderr is not reachable from outside.
 $script:LogPath = Join-Path $env:TEMP "dsh-external-toolbox-host.log"
@@ -89,8 +104,20 @@ function Write-Trace([string]$Text) {
 # Only one helper may live at a time: a second copy would install a second
 # mouse hook and pop the card twice.
 try {
-  $script:singleInstance = New-Object System.Threading.Mutex($false, "Global\dsh-external-toolbox-helper")
-  if (-not $SelfTest -and -not $CardTest -and -not $BarTest -and -not $DragTest -and -not $ActivateTest -and -not $AutoTest -and (-not $script:singleInstance.WaitOne(0))) {
+  $mutexName = "Global\dsh-external-toolbox-helper"
+  if ($script:stateIsExplicit) {
+    # A private state path identifies an isolated test helper. Give it a
+    # separate mutex so it can run next to the desktop's helper.
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($script:StatePath.ToLowerInvariant()))
+      $mutexName += "-" + ([System.BitConverter]::ToString($digest) -replace "-", "").Substring(0, 12)
+    } finally {
+      $sha.Dispose()
+    }
+  }
+  $script:singleInstance = New-Object System.Threading.Mutex($false, $mutexName)
+  if (-not $SelfTest -and -not $CardTest -and -not $BarTest -and -not $DragTest -and -not $ActivateTest -and -not $AutoTest -and -not $SwitchTest -and (-not $script:singleInstance.WaitOne(0))) {
     Write-Json @{ type = "error"; message = "another helper is already running" }
     exit 0
   }
@@ -340,11 +367,13 @@ namespace QuickAsk {
     // the app the user just selected text in.
     public sealed class CardForm : Form {
         public bool ActivateOnShow = true;
+        public bool ClickThrough = false;
         protected override bool ShowWithoutActivation { get { return !ActivateOnShow; } }
         protected override CreateParams CreateParams {
             get {
                 CreateParams cp = base.CreateParams;
                 cp.ExStyle |= 0x08000000;
+                if (ClickThrough) cp.ExStyle |= 0x00000020 | 0x00000080;
                 return cp;
             }
         }
@@ -364,14 +393,14 @@ namespace QuickAsk {
     public sealed class HotkeyWindow : NativeWindow {
         public const int WM_HOTKEY = 0x0312;
         public const int WM_HOOK = 0x8001;
-        private readonly int id;
+        public const int CaptureId = 1;
+        public const int ToggleId = 2;
         public event Action<int> Pressed;
         public event Action<int> HookPing;
         public MouseWatcher Mouse;
         public KeyboardWatcher Keyboard;
 
-        public HotkeyWindow(int id) {
-            this.id = id;
+        public HotkeyWindow() {
             CreateHandle(new CreateParams {
                 Caption = "external-toolbox-hotkey",
                 X = -4000,
@@ -382,11 +411,16 @@ namespace QuickAsk {
         }
 
         public bool Register(uint mods, uint vk) {
-            return Native.RegisterHotKey(Handle, id, mods, vk);
+            return Native.RegisterHotKey(Handle, CaptureId, mods, vk);
+        }
+
+        public bool RegisterToggle(uint mods, uint vk) {
+            return Native.RegisterHotKey(Handle, ToggleId, mods, vk);
         }
 
         public void Unregister() {
-            try { Native.UnregisterHotKey(Handle, id); } catch { }
+            try { Native.UnregisterHotKey(Handle, CaptureId); } catch { }
+            try { Native.UnregisterHotKey(Handle, ToggleId); } catch { }
             try { DestroyHandle(); } catch { }
         }
 
@@ -651,6 +685,12 @@ $T_SAVED       = U 0x5DF2, 0x6536, 0x85CF               # saved
 $T_SAVE_FAILED = U 0x6536, 0x85CF, 0x5931, 0x8D25       # save failed
 $T_SPEAKING    = U 0x6717, 0x8BFB, 0x4E2D               # speaking
 $T_COPIED      = U 0x5DF2, 0x590D, 0x5236               # copied
+$T_TOOLBOX     = U 0x5916, 0x90E8, 0x5DE5, 0x5177, 0x7BB1   # external toolbox
+$T_PAUSED      = U 0x5DF2, 0x6682, 0x505C               # paused
+$T_RESUMED     = U 0x5DF2, 0x5F00, 0x542F               # enabled
+$T_REOPEN      = U 0x91CD, 0x65B0, 0x5F00, 0x542F       # turn on again
+$T_CAN_PAUSE   = U 0x53EF, 0x6682, 0x505C               # can pause
+$T_PRESS       = U 0x6309                               # press
 $T_COPY_DST    = U 0x590D, 0x5236, 0x8BD1, 0x6587       # copy translation
 $T_COPY_SRC    = U 0x590D, 0x5236, 0x539F, 0x6587       # copy original
 $T_NO_TEXT     = U 0x6CA1, 0x53D6, 0x5230, 0x9009, 0x4E2D, 0x6587, 0x672C   # nothing selected
@@ -1119,6 +1159,7 @@ $INK_DIM   = [System.Drawing.Color]::FromArgb(154, 160, 166)
 $ACCENT    = [System.Drawing.Color]::FromArgb(138, 180, 248)
 $OK_INK    = [System.Drawing.Color]::FromArgb(163, 216, 165)
 $ERR_INK   = [System.Drawing.Color]::FromArgb(240, 160, 160)
+$WARN_INK  = [System.Drawing.Color]::FromArgb(242, 193, 123)
 $BTN_BG    = [System.Drawing.Color]::FromArgb(48, 50, 56)
 $BTN_HOVER = [System.Drawing.Color]::FromArgb(62, 65, 72)
 $LINE      = [System.Drawing.Color]::FromArgb(78, 82, 92)
@@ -1183,6 +1224,17 @@ $script:runner = $null
 $script:async = $null
 $script:statusTimer = $null
 $script:langMenu = $null
+$script:enabled = $true
+$script:toast = $null
+$script:toastTimer = $null
+$script:toastStripe = $null
+$script:toastTitle = $null
+$script:toastHint = $null
+$script:uiaDiscard = $false
+$script:toggleHeld = $false
+$script:toggleLatchTimer = $null
+$script:toggleKey = 0
+$script:toggleMods = 0
 
 # ---------------------------------------------------------------- language menu
 
@@ -1702,6 +1754,7 @@ function New-Bar {
 
 function Show-Bar {
   param([hashtable]$Captured)
+  if (-not $script:enabled) { return }
   if ($null -eq $script:bar) { $script:bar = New-Bar }
   $script:barCapture = $Captured
 
@@ -1924,6 +1977,7 @@ function Hide-CardTranslation {
 
 function Show-Card {
   param([hashtable]$Captured)
+  if (-not $script:enabled) { return }
   if ($null -eq $script:card) { New-Card }
 
   if ($null -eq $Captured) {
@@ -1995,6 +2049,181 @@ function Hide-Card {
   # but a selection that is merely still highlighted must not reopen it.
   $script:dismissed = $script:autoShown
   $script:autoShown = ""
+}
+
+# ------------------------------------------------------- master switch
+#
+# Off means no selection UI opens at all: automatic mouse/keyboard capture is
+# ignored, Ctrl+Alt+Q does nothing, and results already in flight are dropped.
+# The toggle itself stays live so the user can always turn it back on.
+
+function Read-ToolboxEnabled {
+  if (-not [System.IO.File]::Exists($script:StatePath)) { return $true }
+  try {
+    $raw = [System.IO.File]::ReadAllText($script:StatePath, [System.Text.Encoding]::UTF8)
+    $state = $raw | ConvertFrom-Json
+    if ($null -eq $state) { return $true }
+    $prop = $state.PSObject.Properties["enabled"]
+    if ($null -eq $prop -or -not ($prop.Value -is [bool])) {
+      Write-Trace ("state ignored (no boolean enabled): " + $script:StatePath)
+      return $true
+    }
+    return [bool]($prop.Value)
+  } catch {
+    # A bad preferences file must never leave the toolbox permanently disabled.
+    Write-Trace ("state read failed: " + $_.Exception.Message)
+    return $true
+  }
+}
+
+function Save-ToolboxEnabled {
+  param([bool]$Value)
+  $temp = $script:StatePath + ".tmp"
+  try {
+    $dir = [System.IO.Path]::GetDirectoryName($script:StatePath)
+    if (-not [string]::IsNullOrWhiteSpace($dir) -and -not [System.IO.Directory]::Exists($dir)) {
+      [void][System.IO.Directory]::CreateDirectory($dir)
+    }
+    $json = (@{ enabled = [bool]$Value } | ConvertTo-Json -Compress)
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($temp, $json, $utf8)
+    if ([System.IO.File]::Exists($script:StatePath)) {
+      try {
+        [System.IO.File]::Replace($temp, $script:StatePath, $null)
+      } catch {
+        [System.IO.File]::Copy($temp, $script:StatePath, $true)
+        [System.IO.File]::Delete($temp)
+      }
+    } else {
+      [System.IO.File]::Move($temp, $script:StatePath)
+    }
+    return $true
+  } catch {
+    Write-Trace ("state save failed: " + $_.Exception.Message)
+    try { if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) } } catch { }
+    return $false
+  }
+}
+
+function Hide-ToggleToast {
+  if ($null -ne $script:toastTimer) { $script:toastTimer.Stop() }
+  if ($null -ne $script:toast -and $script:toast.Visible) { $script:toast.Hide() }
+}
+
+function New-ToggleToast {
+  $f = New-Object QuickAsk.CardForm
+  $f.Text = "dsh-external-toolbox-toggle"
+  $f.ActivateOnShow = $false
+  # A hint must never block the click/typing underneath it or take focus.
+  $f.ClickThrough = $true
+  $f.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+  $f.ShowInTaskbar = $false
+  $f.TopMost = $true
+  $f.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+  $f.BackColor = $CARD_BG
+  $f.ForeColor = $INK
+  $f.Font = Fs 12
+  $f.ClientSize = New-Object System.Drawing.Size((Sz 320), (Sz 62))
+
+  $stripe = New-Object System.Windows.Forms.Panel
+  $stripe.Location = New-Object System.Drawing.Point(0, 0)
+  $stripe.Size = New-Object System.Drawing.Size((Sz 4), (Sz 62))
+  $stripe.BackColor = $ACCENT
+
+  $title = New-Object System.Windows.Forms.Label
+  $title.AutoSize = $false
+  $title.UseMnemonic = $false
+  $title.Location = New-Object System.Drawing.Point((Sz 20), (Sz 8))
+  $title.Size = New-Object System.Drawing.Size((Sz 286), (Sz 25))
+  $title.Font = FsB 14
+  $title.ForeColor = $INK
+  $title.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+
+  $hint = New-Object System.Windows.Forms.Label
+  $hint.AutoSize = $false
+  $hint.UseMnemonic = $false
+  $hint.Location = New-Object System.Drawing.Point((Sz 20), (Sz 34))
+  $hint.Size = New-Object System.Drawing.Size((Sz 286), (Sz 20))
+  $hint.Font = Fs 11.5
+  $hint.ForeColor = $INK_DIM
+  $hint.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+
+  $f.Controls.Add($title)
+  $f.Controls.Add($hint)
+  $f.Controls.Add($stripe)
+  Set-CardRegion $f
+
+  $script:toast = $f
+  $script:toastStripe = $stripe
+  $script:toastTitle = $title
+  $script:toastHint = $hint
+  $script:toastTimer = New-Object System.Windows.Forms.Timer
+  $script:toastTimer.Interval = 1700
+  $script:toastTimer.Add_Tick({ Hide-ToggleToast })
+  return $f
+}
+
+function Show-ToggleToast {
+  param([bool]$Enabled)
+  if ($null -eq $script:toast) { [void](New-ToggleToast) }
+  $dot = [string][char]0x00B7
+  $script:toastTitle.Text = $T_TOOLBOX + " " + $dot + " " + $(if ($Enabled) { $T_RESUMED } else { $T_PAUSED })
+  if ($Enabled) {
+    $script:toastHint.Text = $T_PRESS + " " + $ToggleHotkey + " " + $T_CAN_PAUSE
+    $script:toastStripe.BackColor = $OK_INK
+  } else {
+    $script:toastHint.Text = $T_PRESS + " " + $ToggleHotkey + " " + $T_REOPEN
+    $script:toastStripe.BackColor = $WARN_INK
+  }
+  $cp = New-Object QuickAsk.POINT
+  [void][QuickAsk.Native]::GetCursorPos([ref]$cp)
+  $wa = [System.Windows.Forms.Screen]::FromPoint((New-Object System.Drawing.Point($cp.X, $cp.Y))).WorkingArea
+  $x = $wa.Right - $script:toast.Width - (Sz 24)
+  $y = $wa.Bottom - $script:toast.Height - (Sz 24)
+  if ($x -lt $wa.Left) { $x = $wa.Left }
+  if ($y -lt $wa.Top) { $y = $wa.Top }
+  $script:toast.Location = New-Object System.Drawing.Point($x, $y)
+  $script:toast.Show()
+  $script:toast.BringToFront()
+  $script:toastTimer.Stop()
+  $script:toastTimer.Start()
+  Write-Trace ("toast shown enabled=" + [string]$Enabled + " at " + [string]$x + "," + [string]$y)
+}
+
+function Set-ToolboxEnabled {
+  param([bool]$Value, [bool]$Announce = $true)
+  if ($script:enabled -eq $Value) { return }
+  $script:enabled = $Value
+  if (-not $Value) {
+    # Stop a pending gesture before it gets to capture, and drop probe output
+    # that may finish after this message was queued.
+    if ($null -ne $script:gestureTimer) { $script:gestureTimer.Stop() }
+    $script:gestureAttempt = 0
+    $script:autoCandidate = ""
+    $script:autoCount = 0
+    if ($null -ne $script:uiaAsync) { $script:uiaDiscard = $true }
+    if ($script:jsonKind -eq "word") {
+      $script:jsonKind = ""
+      $script:jsonPayload = $null
+    }
+    Hide-LangMenu
+    Hide-WordPopup
+    Hide-Card
+    Hide-Bar
+  } else {
+    # A selection left highlighted while paused is not a fresh gesture.
+    $script:autoCandidate = ""
+    $script:autoCount = 0
+    $script:dismissed = ""
+    $script:gestureAttempt = 0
+    $script:watchGate = (Get-Date).AddMilliseconds(350)
+  }
+  $persisted = Save-ToolboxEnabled -Value $Value
+  Write-Trace ("switch enabled=" + [string]$Value + " persisted=" + [string]$persisted)
+  Write-Json @{ type = "toggle"; enabled = [bool]$Value; hotkey = $ToggleHotkey; persisted = [bool]$persisted }
+  if ($Announce) {
+    try { Show-ToggleToast $Value } catch { Write-Trace ("toast failed: " + $_.Exception.Message) }
+  }
 }
 
 # ---------------------------------------------------------------- auto watch
@@ -2077,6 +2306,10 @@ function Test-WorthShowing([string]$Text) {
 
 function Show-AutoCapture {
   param([string]$Text)
+  if (-not $script:enabled) {
+    Write-Trace ("auto blocked (paused) chars=" + $Text.Length)
+    return
+  }
   if ([string]::IsNullOrWhiteSpace($Text)) { return }
   $Text = $Text -replace "`r`n", "`n"
   if ($Text.Trim().Length -lt 2) { return }
@@ -2121,6 +2354,7 @@ function Show-AutoCapture {
 # Mouse and keyboard hooks both land here: give the application a moment to
 # finish its own selection handling, then retry a few times.
 function Start-GestureCapture {
+  if (-not $script:enabled) { return }
   $script:hb.step = "gesture"
   if ($null -eq $script:gestureTimer) { return }
   # Dragging our own card or pill is not a selection gesture.
@@ -2304,6 +2538,7 @@ function Test-CaptureBlocked {
 }
 
 function Invoke-AutoCapture {
+  if (-not $script:enabled) { Write-Trace "auto skip paused"; return $false }
   if ($script:busy) { Write-Trace "auto skip busy"; return $false }
   $owner = Get-ForegroundOwnerPid
   if ($owner -eq $PID) { Write-Trace "auto skip foreground-self"; return $false }
@@ -2446,6 +2681,7 @@ $script:uiaPoll = $null
 
 function Start-UiaProbe {
   param([string]$Reason)
+  if (-not $script:enabled) { return $false }
   if ($null -ne $script:uiaAsync -and -not $script:uiaAsync.IsCompleted) { return $false }
   if ($null -eq $script:uiaPoll) {
     $script:uiaPoll = New-Object System.Windows.Forms.Timer
@@ -2453,6 +2689,7 @@ function Start-UiaProbe {
     $script:uiaPoll.Add_Tick({ Poll-UiaProbe })
   }
   $script:uiaReason = $Reason
+  $script:uiaDiscard = $false
   # Create once: constructing a runspace costs tens of milliseconds and
   # this runs on the hook thread.
   if ($null -eq $script:uiaRunner) { $script:uiaRunner = [powershell]::Create() }
@@ -2482,6 +2719,11 @@ function Poll-UiaProbe {
   } catch { $raw = "" }
   $reason = $script:uiaReason
   Stop-UiaProbe
+  if (-not $script:enabled -or $script:uiaDiscard) {
+    $script:uiaDiscard = $false
+    Write-Trace "auto dropped (paused)"
+    return
+  }
   $text = ""
   try {
     if ($raw -ne "") { $text = [string](($raw | ConvertFrom-Json).text) }
@@ -2521,6 +2763,7 @@ function Update-Guarded {
 
 function Apply-WatchText([string]$text) {
   # Runs on the UI thread with an already-computed selection.
+  if (-not $script:enabled) { return }
   if ([string]::IsNullOrWhiteSpace($text) -or $text.Trim().Length -lt 2) {
     $script:autoCandidate = ""
     $script:autoCount = 0
@@ -2541,6 +2784,7 @@ function Watch-Selection {
   # and name the last step it entered.
   $script:hb.n = $script:hb.n + 1
   $script:hb.step = "watch"
+  if (-not $script:enabled) { return }
   if ($script:busy) { return }
   if (-not $CaptureSelf -and (Get-ForegroundOwnerPid) -eq $PID) { return }
   if (Test-CaptureBlocked -ne "") { return }
@@ -2802,6 +3046,7 @@ function Hide-WordPopup {
 
 function Show-WordPopup {
   param([string]$Word, [string]$Entry, [string]$Match, [string]$Ipa = "")
+  if (-not $script:enabled) { return }
   if ($null -eq $script:wordPop) { New-WordPopup }
   $lines = @()
   foreach ($line in ($Entry -split "`n")) {
@@ -2847,6 +3092,7 @@ function Show-WordPopup {
 }
 function Invoke-WordLookup {
   param([string]$Word)
+  if (-not $script:enabled) { return }
   $url = Get-WordUrl
   if ([string]::IsNullOrWhiteSpace($url)) { return }
   $sentence = $script:srcText
@@ -2860,6 +3106,7 @@ function Invoke-WordLookup {
 }
 
 function Apply-WordData($data, [string]$word) {
+  if (-not $script:enabled) { return }
   if ($null -eq $data -or $data.ok -ne $true) {
     Write-Trace ("word lookup failed: " + $word)
     return
@@ -3226,6 +3473,7 @@ function Open-VocabBook {
 }
 function Start-Task {
   param([string]$Task = "translate")
+  if (-not $script:enabled) { return }
   if ($script:busy) { return }
   if ([string]::IsNullOrEmpty($script:lastId)) { return }
   $url = Get-TaskUrl $Task
@@ -3723,19 +3971,193 @@ if ($Once) {
   }
 }
 
+# ---------------------------------------------------------------- hotkey dispatch
+
+function Invoke-ToolboxHotkey {
+  param([int]$Id)
+  if ($Id -eq [QuickAsk.HotkeyWindow]::ToggleId) {
+    # Holding Alt+Q makes Windows repeat WM_HOTKEY. One press must mean one
+    # toggle, so latch until both the key and its modifiers are released.
+    if ($script:toggleHeld) { return }
+    $script:toggleHeld = $true
+    try {
+      Set-ToolboxEnabled (-not $script:enabled)
+    } catch {
+      Write-Json @{ type = "error"; message = $_.Exception.Message }
+    }
+    if ($null -eq $script:toggleLatchTimer) {
+      $script:toggleLatchTimer = New-Object System.Windows.Forms.Timer
+      $script:toggleLatchTimer.Interval = 30
+      $script:toggleLatchTimer.Add_Tick({
+        $mods = [int]$script:toggleMods
+        $held = (([QuickAsk.Native]::GetAsyncKeyState([int]$script:toggleKey)) -band 0x8000) -ne 0
+        if (($mods -band 0x1) -ne 0) { $held = $held -or ((([QuickAsk.Native]::GetAsyncKeyState(0x12)) -band 0x8000) -ne 0) }
+        if (($mods -band 0x2) -ne 0) { $held = $held -or ((([QuickAsk.Native]::GetAsyncKeyState(0x11)) -band 0x8000) -ne 0) }
+        if (($mods -band 0x4) -ne 0) { $held = $held -or ((([QuickAsk.Native]::GetAsyncKeyState(0x10)) -band 0x8000) -ne 0) }
+        if (($mods -band 0x8) -ne 0) {
+          $held = $held -or ((([QuickAsk.Native]::GetAsyncKeyState(0x5B)) -band 0x8000) -ne 0) -or ((([QuickAsk.Native]::GetAsyncKeyState(0x5C)) -band 0x8000) -ne 0)
+        }
+        if (-not $held) {
+          $script:toggleLatchTimer.Stop()
+          $script:toggleHeld = $false
+        }
+      })
+    }
+    $script:toggleLatchTimer.Start()
+    return
+  }
+  if ($Id -ne [QuickAsk.HotkeyWindow]::CaptureId) { return }
+  if (-not $script:enabled) {
+    if ($env:QUICKASK_DEBUG) { Write-Json @{ type = "hotkey"; id = $Id; ignored = "paused" } }
+    return
+  }
+  if ($env:QUICKASK_DEBUG) { Write-Json @{ type = "hotkey"; id = $Id } }
+  try {
+    # never read the card's own text back as the selection
+    if ($null -ne $script:card -and $script:card.Visible) { $script:card.Hide() }
+    $captured = Invoke-Capture
+    if ($null -ne $captured) {
+      $script:autoShown = [string]$captured.text
+      Write-Json $captured
+    }
+    Hide-Bar
+    Show-Card $captured
+  } catch {
+    Write-Json @{ type = "error"; message = $_.Exception.Message }
+  }
+}
+
+# ---------------------------------------------------------------- switch test
+
+if ($SwitchTest) {
+  # With no private path provided, never touch the user's real switch state.
+  if (-not $script:stateIsExplicit) {
+    $script:StatePath = Join-Path $env:TEMP ("dsh-toolbox-switchtest-" + [guid]::NewGuid().ToString("N") + ".json")
+  }
+  if ([System.IO.File]::Exists($script:StatePath)) { Remove-Item -LiteralPath $script:StatePath -Force }
+  $script:hb = @{ n = 0; step = "switch-test" }
+  $script:enabled = Read-ToolboxEnabled
+  $r = @{}
+  $r.initialEnabled = [bool]$script:enabled
+  $r.initialFileExists = [System.IO.File]::Exists($script:StatePath)
+
+  function Save-SwitchShot {
+    param([string]$Suffix)
+    if ([string]::IsNullOrWhiteSpace($ShotPath) -or $null -eq $script:toast) { return "" }
+    $path = $ShotPath + "." + $Suffix + ".png"
+    $form = $script:toast
+    $form.Refresh()
+    [System.Windows.Forms.Application]::DoEvents()
+    Start-Sleep -Milliseconds 120
+    $rect = $form.Bounds
+    $bmp = New-Object System.Drawing.Bitmap -ArgumentList $rect.Width, $rect.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    try { [void][QuickAsk.Native]::PrintWindow($form.Handle, $hdc, 2) } finally { $g.ReleaseHdc($hdc) }
+    $g.Dispose()
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+    return $path
+  }
+
+  $sample = "The quick brown fox jumps over the lazy dog."
+  Show-AutoCapture $sample
+  $r.autoShowsWhenEnabled = ($null -ne $script:bar -and $script:bar.Visible)
+  $fgBefore = [QuickAsk.Native]::GetForegroundWindow()
+  Set-ToolboxEnabled $false
+  $r.offState = (-not $script:enabled)
+  $r.hidesOpenBar = ($null -eq $script:bar -or -not $script:bar.Visible)
+  $r.autoStateCleared = ($script:autoShown -eq "")
+  $r.pausedToastVisible = ($null -ne $script:toast -and $script:toast.Visible)
+  $fgAfter = [QuickAsk.Native]::GetForegroundWindow()
+  $r.toastDidNotTakeFocus = ($fgBefore -eq $fgAfter)
+  $exStyle = 0
+  if ($null -ne $script:toast) { $exStyle = [int][QuickAsk.Native]::GetWindowLongW($script:toast.Handle, -20) }
+  $r.toastNoActivate = (($exStyle -band 0x08000000) -ne 0)
+  $r.toastClickThrough = (($exStyle -band 0x20) -ne 0)
+  $r.toastTopMost = (($exStyle -band 0x8) -ne 0)
+  $shotPaused = Save-SwitchShot "paused"
+  try {
+    $saved = Get-Content -Raw -LiteralPath $script:StatePath | ConvertFrom-Json
+    $r.savedOff = ($saved.enabled -is [bool] -and $saved.enabled -eq $false)
+  } catch { $r.savedOff = $false }
+
+  $shownBefore = $script:autoShown
+  $hbBefore = $script:hb.n
+  Show-AutoCapture $sample
+  $r.invokeBlocked = (-not (Invoke-AutoCapture))
+  Start-GestureCapture
+  Watch-Selection
+  Invoke-ToolboxHotkey -Id ([QuickAsk.HotkeyWindow]::CaptureId)
+  $r.showBlocked = ($script:autoShown -eq $shownBefore -and ($null -eq $script:bar -or -not $script:bar.Visible))
+  $r.probeBlocked = ($null -eq $script:uiaAsync)
+  $r.watchHeartbeatOnly = ($script:hb.n -eq ($hbBefore + 1) -and $null -eq $script:uiaAsync)
+  $r.manualBlocked = ($null -eq $script:card -or -not $script:card.Visible)
+
+  for ($i = 0; $i -lt 44; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+  $r.toastAutoHidden = ($null -ne $script:toast -and -not $script:toast.Visible)
+
+  Set-ToolboxEnabled $true
+  $r.onState = [bool]$script:enabled
+  $r.resumedToastVisible = ($null -ne $script:toast -and $script:toast.Visible)
+  $shotEnabled = Save-SwitchShot "enabled"
+  $r.resumedTitle = [string]$script:toastTitle.Text
+  try {
+    $saved = Get-Content -Raw -LiteralPath $script:StatePath | ConvertFrom-Json
+    $r.savedOn = ($saved.enabled -is [bool] -and $saved.enabled -eq $true)
+  } catch { $r.savedOn = $false }
+  Show-AutoCapture "Another selected sentence should show the bar again."
+  $r.autoShowsAgain = ($null -ne $script:bar -and $script:bar.Visible)
+  Hide-Bar
+  $r.fileReloadsOn = [bool](Read-ToolboxEnabled)
+  # Holding Alt+Q repeats WM_HOTKEY; one press/one release is one toggle.
+  Invoke-ToolboxHotkey -Id ([QuickAsk.HotkeyWindow]::ToggleId)
+  $firstOff = (-not $script:enabled -and $script:toggleHeld)
+  Invoke-ToolboxHotkey -Id ([QuickAsk.HotkeyWindow]::ToggleId)
+  $r.latchBlocksRepeat = ($firstOff -and -not $script:enabled)
+  for ($i = 0; $i -lt 10; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+  $r.latchClearsOnRelease = (-not $script:toggleHeld)
+  Invoke-ToolboxHotkey -Id ([QuickAsk.HotkeyWindow]::ToggleId)
+  $r.latchAllowsNextPress = [bool]$script:enabled
+  Hide-ToggleToast
+  for ($i = 0; $i -lt 44; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50 }
+  $r.toastEnabledHidden = ($null -ne $script:toast -and -not $script:toast.Visible)
+
+  $ok = $r.initialEnabled -and -not $r.initialFileExists -and $r.autoShowsWhenEnabled -and
+    $r.offState -and $r.hidesOpenBar -and $r.autoStateCleared -and $r.pausedToastVisible -and
+    $r.toastDidNotTakeFocus -and $r.toastNoActivate -and $r.toastClickThrough -and $r.toastTopMost -and
+    $r.savedOff -and $r.showBlocked -and $r.invokeBlocked -and $r.probeBlocked -and
+    $r.watchHeartbeatOnly -and $r.manualBlocked -and $r.toastAutoHidden -and $r.onState -and
+    $r.resumedToastVisible -and $r.savedOn -and $r.autoShowsAgain -and $r.fileReloadsOn -and
+    $r.latchBlocksRepeat -and $r.latchClearsOnRelease -and $r.latchAllowsNextPress -and $r.toastEnabledHidden
+  Write-Json @{ type = "switchtest"; ok = [bool]$ok; results = $r; shotPaused = $shotPaused; shotEnabled = $shotEnabled; statePath = $script:StatePath }
+  if ($null -ne $script:toast) { $script:toast.Close() }
+  if (Test-Path -LiteralPath $script:StatePath) { Remove-Item -LiteralPath $script:StatePath -Force -ErrorAction SilentlyContinue }
+  exit $(if ($ok) { 0 } else { 1 })
+}
+
 # ---------------------------------------------------------------- hotkey loop
 
+$script:enabled = Read-ToolboxEnabled
 $hotkeyInfo = ConvertTo-Hotkey $Hotkey
-$window = New-Object QuickAsk.HotkeyWindow -ArgumentList 1
+$toggleInfo = ConvertTo-Hotkey $ToggleHotkey
+$script:toggleMods = [int]$toggleInfo.mods
+$script:toggleKey = [int]$toggleInfo.key
+$window = New-Object QuickAsk.HotkeyWindow
 $script:active = $window.Register([uint32]$hotkeyInfo.mods, [uint32]$hotkeyInfo.key)
+$toggleReady = [bool]$window.RegisterToggle([uint32]$toggleInfo.mods, [uint32]$toggleInfo.key)
 if (-not $script:active) {
   # Auto watch still works without a hotkey, so a taken shortcut is not fatal.
   Write-Json @{ type = "error"; message = "RegisterHotKey failed (hotkey already taken?)" }
   if ($NoAuto) { exit 1 }
 }
+if (-not $toggleReady) {
+  Write-Trace ("toggle hotkey registration failed: " + $ToggleHotkey)
+  Write-Json @{ type = "error"; message = ("RegisterHotKey failed for toggle " + $ToggleHotkey + " (hotkey already taken?)") }
+}
 New-Card
-Write-Trace ("ready hwnd=" + [string]$window.Handle.ToInt64() + " auto=" + [string](-not $NoAuto))
-Write-Json @{ type = "ready"; hotkey = $Hotkey; auto = (-not $NoAuto); pid = $PID; hwnd = [string]$window.Handle.ToInt64() }
+Write-Trace ("ready hwnd=" + [string]$window.Handle.ToInt64() + " auto=" + [string](-not $NoAuto) + " enabled=" + [string]$script:enabled + " toggle=" + $ToggleHotkey + " toggleReady=" + [string]$toggleReady)
+Write-Json @{ type = "ready"; hotkey = $Hotkey; toggleHotkey = $ToggleHotkey; toggleReady = [bool]$toggleReady; enabled = [bool]$script:enabled; auto = (-not $NoAuto); pid = $PID; hwnd = [string]$window.Handle.ToInt64() }
 
 if (-not $NoAuto) {
   # Selection made with the mouse: the hook fires right after the button comes
@@ -3839,20 +4261,7 @@ if ($ParentPid -gt 0) {
 
 $window.Add_Pressed({
   param($id)
-  if ($env:QUICKASK_DEBUG) { Write-Json @{ type = "hotkey" } }
-  try {
-    # never read the card's own text back as the selection
-    if ($null -ne $script:card -and $script:card.Visible) { $script:card.Hide() }
-    $captured = Invoke-Capture
-    if ($null -ne $captured) {
-      $script:autoShown = [string]$captured.text
-      Write-Json $captured
-    }
-    Hide-Bar
-    Show-Card $captured
-  } catch {
-    Write-Json @{ type = "error"; message = $_.Exception.Message }
-  }
+  Invoke-ToolboxHotkey -Id ([int]$id)
 })
 
 try {
